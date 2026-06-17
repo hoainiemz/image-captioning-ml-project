@@ -8,7 +8,7 @@ The project focuses on building, training, evaluating, and visualizing several i
 
 Image captioning is a task that combines computer vision and natural language processing. Given an input image, the model generates a natural-language sentence describing the visual content of that image.
 
-In this project, we experiment with both classical encoder-decoder models and modern vision-language models:
+In this project, we experiment with both classical encoder-decoder models and modern vision-language models, checkpoints for demographics are available on [google drive](https://drive.google.com/drive/folders/1GfeQlr_vMGplBDHvX4Dw9AAHk4lCUxks?usp=sharing):
 
 - **ResNet50 + LSTM**
 - **ResNet50 + Adaptive Attention LSTM**
