@@ -1,0 +1,438 @@
+# eval/eval_clipcap_official_transformer_flickr8k.py
+
+from __future__ import annotations
+
+import json
+import platform
+import sys
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+import torch
+from PIL import Image
+from torch.utils.data import DataLoader, Dataset
+from tqdm.auto import tqdm
+from transformers import GPT2Tokenizer
+
+import clip
+
+
+# ============================================================
+# Make project root importable
+# ============================================================
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+
+from models.clipcap_official_model import (
+    ClipCaptionPrefix,
+    MappingType,
+)
+
+
+# ============================================================
+# Config
+# ============================================================
+
+FLICKR8K_ROOT = Path("/content/flickr8k")
+PROCESSED_DIR = FLICKR8K_ROOT / "processed"
+TEST_MANIFEST_PATH = PROCESSED_DIR / "test_images.jsonl"
+
+CHECKPOINT_PATH = PROJECT_ROOT / "checkpoints" / "transformer_weights.pt"
+
+OUTPUT_PATH = (
+    PROJECT_ROOT
+    / "runs"
+    / "eval_outputs"
+    / "flickr8k_test"
+    / "clipcap_official_transformer_flickr8k_greedy.jsonl"
+)
+
+MODEL_NAME = "clipcap_official_transformer"
+RUN_ID = "clipcap_official_transformer_rn50x4_coco_ckpt_flickr8k_test_greedy"
+
+TRAIN_DATASET = "coco2017"
+TEST_DATASET = "flickr8k"
+SPLIT = "test"
+
+# Official checkpoint inspection: input dim 640 -> OpenAI CLIP RN50x4
+CLIP_MODEL_TYPE = "RN50x4"
+PREFIX_SIZE = 640
+
+PREFIX_LENGTH = 40
+PREFIX_LENGTH_CLIP = 40
+NUM_LAYERS = 8
+
+BATCH_SIZE = 16
+NUM_WORKERS = 0 if platform.system().lower() == "windows" else 2
+
+MAX_NEW_TOKENS = 30
+
+# Official train.py default normalize_prefix=False
+NORMALIZE_PREFIX = False
+
+# Official ClipCap generation commonly stops at period.
+STOP_TOKEN = "."
+
+DECODE_METHOD = "greedy"
+BEAM_WIDTH: Optional[int] = None
+
+DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+
+# Debug only. None = full 8091 images.
+TEST_SAMPLE_SIZE: Optional[int] = None
+
+
+# ============================================================
+# IO helpers
+# ============================================================
+
+def load_jsonl(path: str | Path) -> List[Dict[str, Any]]:
+    path = Path(path)
+    items: List[Dict[str, Any]] = []
+
+    with open(path, "r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if line:
+                items.append(json.loads(line))
+
+    return items
+
+
+def write_jsonl_row(path: str | Path, row: Dict[str, Any]) -> None:
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+
+def clean_caption(text: str) -> str:
+    text = str(text).strip()
+    text = " ".join(text.split())
+
+    text = text.replace(" .", ".")
+    text = text.replace(" ,", ",")
+    text = text.replace(" !", "!")
+    text = text.replace(" ?", "?")
+    text = text.replace(" ;", ";")
+    text = text.replace(" :", ":")
+
+    return text.strip()
+
+
+def load_image_rgb(path: str | Path) -> Image.Image:
+    return Image.open(path).convert("RGB")
+
+
+def to_jsonable_id(x: Any) -> Any:
+    if torch.is_tensor(x):
+        x = x.detach().cpu().item()
+
+    try:
+        return int(x)
+    except Exception:
+        return x
+
+
+# ============================================================
+# Dataset
+# ============================================================
+
+class Flickr8kImageDataset(Dataset):
+    def __init__(
+        self,
+        items: List[Dict[str, Any]],
+        flickr8k_root: str | Path,
+        preprocess,
+    ):
+        self.items = items
+        self.flickr8k_root = Path(flickr8k_root)
+        self.preprocess = preprocess
+
+    def __len__(self) -> int:
+        return len(self.items)
+
+    def __getitem__(self, idx: int) -> Dict[str, Any]:
+        item = self.items[idx]
+
+        rel_path = item.get("image_path")
+        if rel_path is None:
+            rel_path = f"Images/{item['file_name']}"
+
+        image_path = self.flickr8k_root / rel_path
+
+        image = load_image_rgb(image_path)
+        image_tensor = self.preprocess(image)
+
+        return {
+            "image": image_tensor,
+            "image_id": item["image_id"],
+            "file_name": item["file_name"],
+            "image_path": str(rel_path),
+            "references": item.get("captions", []),
+        }
+
+
+def flickr8k_collate_fn(batch: List[Dict[str, Any]]) -> Dict[str, Any]:
+    return {
+        "images": torch.stack([x["image"] for x in batch], dim=0),
+        "image_ids": [x["image_id"] for x in batch],
+        "file_names": [x["file_name"] for x in batch],
+        "image_paths": [x["image_path"] for x in batch],
+        "references": [x["references"] for x in batch],
+    }
+
+
+# ============================================================
+# Model / checkpoint
+# ============================================================
+
+def load_official_clipcap_model(device: torch.device) -> ClipCaptionPrefix:
+    model = ClipCaptionPrefix(
+        prefix_length=PREFIX_LENGTH,
+        clip_length=PREFIX_LENGTH_CLIP,
+        prefix_size=PREFIX_SIZE,
+        num_layers=NUM_LAYERS,
+        mapping_type=MappingType.Transformer,
+    )
+
+    checkpoint = torch.load(CHECKPOINT_PATH, map_location="cpu")
+
+    if not isinstance(checkpoint, dict):
+        raise TypeError(f"Expected checkpoint state_dict, got {type(checkpoint)}")
+
+    filtered_checkpoint = {}
+    dropped_keys = []
+
+    for key, value in checkpoint.items():
+        # Old transformers GPT-2 causal-mask buffers.
+        if key.endswith(".attn.bias") or key.endswith(".attn.masked_bias"):
+            dropped_keys.append(key)
+            continue
+
+        filtered_checkpoint[key] = value
+
+    print(f"[INFO] Dropped old GPT-2 attention buffer keys: {len(dropped_keys)}")
+
+    model.load_state_dict(filtered_checkpoint, strict=True)
+
+    model = model.to(device)
+    model.eval()
+
+    print("[OK] Loaded official ClipCap checkpoint with strict=True after buffer filtering")
+    return model
+
+
+# ============================================================
+# Generation
+# ============================================================
+
+@torch.no_grad()
+def generate_greedy_official(
+    model: ClipCaptionPrefix,
+    tokenizer: GPT2Tokenizer,
+    prefix: torch.Tensor,
+    max_new_tokens: int,
+    stop_token: str = ".",
+) -> torch.Tensor:
+    """
+    Official-style greedy generation.
+
+    prefix: OpenAI CLIP image embedding, shape [B, 640] for RN50x4.
+    """
+    device = prefix.device
+    batch_size = prefix.shape[0]
+
+    stop_token_id = tokenizer.encode(stop_token)[0]
+    eos_token_id = tokenizer.eos_token_id
+
+    prefix_embed = model.clip_project(prefix)
+    prefix_embed = prefix_embed.view(
+        batch_size,
+        model.prefix_length,
+        model.gpt_embedding_size,
+    )
+
+    generated_tokens: List[torch.Tensor] = []
+    generated_embed = prefix_embed
+
+    finished = torch.zeros(batch_size, dtype=torch.bool, device=device)
+
+    for _ in range(max_new_tokens):
+        outputs = model.gpt(
+            inputs_embeds=generated_embed,
+            return_dict=True,
+        )
+
+        logits = outputs.logits[:, -1, :]
+        next_token = torch.argmax(logits, dim=-1)
+
+        next_token = next_token.masked_fill(finished, stop_token_id)
+        generated_tokens.append(next_token)
+
+        finished = finished | (next_token == stop_token_id)
+        if eos_token_id is not None:
+            finished = finished | (next_token == eos_token_id)
+
+        next_token_embed = model.gpt.transformer.wte(next_token).unsqueeze(1)
+        generated_embed = torch.cat([generated_embed, next_token_embed], dim=1)
+
+        if bool(finished.all()):
+            break
+
+    if not generated_tokens:
+        return torch.empty(batch_size, 0, dtype=torch.long, device=device)
+
+    return torch.stack(generated_tokens, dim=1)
+
+
+# ============================================================
+# Main eval
+# ============================================================
+
+@torch.no_grad()
+def generate_eval_jsonl() -> None:
+    device = torch.device(DEVICE)
+
+    print(f"[INFO] Device: {device}")
+    print(f"[INFO] Project root: {PROJECT_ROOT}")
+    print(f"[INFO] Flickr8k root: {FLICKR8K_ROOT}")
+    print(f"[INFO] Test manifest: {TEST_MANIFEST_PATH}")
+    print(f"[INFO] Checkpoint: {CHECKPOINT_PATH}")
+    print(f"[INFO] CLIP model type: {CLIP_MODEL_TYPE}")
+    print(f"[INFO] Normalize prefix: {NORMALIZE_PREFIX}")
+
+    if not TEST_MANIFEST_PATH.exists():
+        raise FileNotFoundError(f"Flickr8k test manifest not found: {TEST_MANIFEST_PATH}")
+
+    if not CHECKPOINT_PATH.exists():
+        raise FileNotFoundError(f"Checkpoint not found: {CHECKPOINT_PATH}")
+
+    output_path = Path(OUTPUT_PATH)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    if output_path.exists():
+        output_path.unlink()
+        print(f"[INFO] Removed old output: {output_path}")
+
+    items = load_jsonl(TEST_MANIFEST_PATH)
+    if TEST_SAMPLE_SIZE is not None:
+        items = items[: int(TEST_SAMPLE_SIZE)]
+
+    print(f"[INFO] Test images: {len(items)}")
+
+    tokenizer = GPT2Tokenizer.from_pretrained("gpt2")
+    if tokenizer.pad_token is None:
+        tokenizer.pad_token = tokenizer.eos_token
+
+    print("[INFO] Loading OpenAI CLIP...")
+    clip_model, preprocess = clip.load(CLIP_MODEL_TYPE, device=device, jit=False)
+    clip_model.eval()
+
+    print("[INFO] Loading official ClipCap...")
+    model = load_official_clipcap_model(device=device)
+
+    dataset = Flickr8kImageDataset(
+        items=items,
+        flickr8k_root=FLICKR8K_ROOT,
+        preprocess=preprocess,
+    )
+
+    loader = DataLoader(
+        dataset,
+        batch_size=BATCH_SIZE,
+        shuffle=False,
+        num_workers=NUM_WORKERS,
+        pin_memory=(device.type == "cuda"),
+        collate_fn=flickr8k_collate_fn,
+    )
+
+    total = 0
+    stop_token_id = tokenizer.encode(STOP_TOKEN)[0]
+
+    for batch in tqdm(loader, desc="Generating Flickr8k captions"):
+        images = batch["images"].to(device, non_blocking=True)
+
+        # RN50x4 -> [B, 640]
+        prefix = clip_model.encode_image(images).float()
+
+        if int(prefix.shape[-1]) != PREFIX_SIZE:
+            raise RuntimeError(
+                f"Expected prefix dim {PREFIX_SIZE}, got {prefix.shape[-1]}. "
+                f"Check CLIP_MODEL_TYPE={CLIP_MODEL_TYPE}."
+            )
+
+        if NORMALIZE_PREFIX:
+            prefix = prefix / prefix.norm(2, dim=-1, keepdim=True).clamp_min(1e-8)
+
+        generated_ids = generate_greedy_official(
+            model=model,
+            tokenizer=tokenizer,
+            prefix=prefix,
+            max_new_tokens=MAX_NEW_TOKENS,
+            stop_token=STOP_TOKEN,
+        )
+
+        generated_ids = generated_ids.detach().cpu()
+
+        image_ids: List[Any] = batch["image_ids"]
+        file_names: List[str] = batch["file_names"]
+        image_paths: List[str] = batch["image_paths"]
+        references: List[List[str]] = batch["references"]
+
+        for i in range(generated_ids.size(0)):
+            token_ids = generated_ids[i].tolist()
+
+            # Cut at stop token, but keep the period.
+            if stop_token_id in token_ids:
+                end_idx = token_ids.index(stop_token_id) + 1
+                token_ids = token_ids[:end_idx]
+
+            generated_caption = tokenizer.decode(
+                token_ids,
+                skip_special_tokens=True,
+                clean_up_tokenization_spaces=False,
+            )
+            generated_caption = clean_caption(generated_caption)
+
+            row = {
+                "run_id": RUN_ID,
+                "model_name": MODEL_NAME,
+                "checkpoint": str(CHECKPOINT_PATH),
+                "train_dataset": TRAIN_DATASET,
+                "test_dataset": TEST_DATASET,
+                "split": SPLIT,
+                "decode_method": DECODE_METHOD,
+                "beam_width": BEAM_WIDTH,
+                "max_new_tokens": MAX_NEW_TOKENS,
+
+                "clip_model_type": CLIP_MODEL_TYPE,
+                "prefix_size": PREFIX_SIZE,
+                "prefix_length": PREFIX_LENGTH,
+                "prefix_length_clip": PREFIX_LENGTH_CLIP,
+                "normalize_prefix": NORMALIZE_PREFIX,
+
+                "image_id": to_jsonable_id(image_ids[i]),
+                "file_name": str(file_names[i]),
+                "image_path": str(image_paths[i]),
+
+                "generated_caption": generated_caption,
+                "references": references[i],
+            }
+
+            write_jsonl_row(output_path, row)
+            total += 1
+
+    print(f"[OK] Wrote {total} predictions -> {output_path}")
+
+    if total > 0:
+        with open(output_path, "r", encoding="utf-8") as f:
+            first_row = json.loads(next(f))
+
+        print("\n[DEBUG] First row:")
+        print(json.dumps(first_row, ensure_ascii=False, indent=2))
+
+
+if __name__ == "__main__":
+    generate_eval_jsonl()

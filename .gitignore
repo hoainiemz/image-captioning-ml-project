@@ -1,0 +1,60 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.pytest_cache/
+.mypy_cache/
+
+# Environments
+.venv/
+venv/
+env/
+.env
+.env.*
+
+# Jupyter / Colab
+.ipynb_checkpoints/
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Datasets
+data/
+datasets/
+coco2017/
+flickr8k/
+flickr30k/
+
+# Processed features / cache
+processed/
+features/
+embedding_features/
+*_features/
+*.npy
+*.npz
+*.pkl
+*.pickle
+
+# Model weights / checkpoints
+checkpoints/
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+
+# Training logs
+runs/
+wandb/
+lightning_logs/
+logs/
+
+# Large outputs
+outputs/
+predictions/
+*.zip
+*.tar
+*.tar.gz
